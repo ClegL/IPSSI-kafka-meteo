@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 import requests
 from kafka import KafkaProducer
 
+from geocodage import localiser
+
 URL = "https://api.open-meteo.com/v1/forecast"
 
 
@@ -36,13 +38,24 @@ def recuperer_meteo(latitude, longitude):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("latitude", type=float)
-    parser.add_argument("longitude", type=float)
+    parser.add_argument("lieu", help="Ville ou latitude")
+    parser.add_argument("pays", help="Pays (nom anglais ou code ISO) ou longitude")
     parser.add_argument("--interval", type=int, default=60)
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
-    if not (-90 <= args.latitude <= 90 and -180 <= args.longitude <= 180):
-        parser.error("Coordonnees invalides")
+    try:
+        latitude, longitude = float(args.lieu), float(args.pays)
+    except ValueError:
+        try:
+            lieu = localiser(args.lieu, args.pays)
+        except (ValueError, requests.RequestException) as erreur:
+            parser.error(str(erreur))
+    else:
+        if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+            parser.error("Coordonnees invalides")
+        # Compatibilite avec l'exercice 3, sans inventer de ville
+        lieu = {"city": None, "country": None,
+                "latitude": latitude, "longitude": longitude}
     if args.interval < 1:
         parser.error("L'intervalle doit etre positif")
 
@@ -55,10 +68,12 @@ def main():
     try:
         while True:
             try:
-                message = recuperer_meteo(args.latitude, args.longitude)
+                message = recuperer_meteo(lieu["latitude"], lieu["longitude"])
+                message.update(lieu)
                 # Eviter de republier la meme mesure pendant cette execution
                 if message["event_time"] != derniere_date:
-                    producteur.send("weather_stream", value=message).get(timeout=15)
+                    cle = f'{lieu["latitude"]},{lieu["longitude"]}'.encode("utf-8")
+                    producteur.send("weather_stream", key=cle, value=message).get(timeout=15)
                     derniere_date = message["event_time"]
                     print(json.dumps(message, ensure_ascii=False), flush=True)
             except requests.RequestException as erreur:

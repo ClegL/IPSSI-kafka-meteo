@@ -190,3 +190,39 @@ docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-s
 ```
 
 Documentation de la source : https://open-meteo.com/en/docs/historical-weather-api
+
+## Exercice 13 - Anomalies et interface web
+
+Le job `weather_anomalies.py` joint les mesures de `weather_transformed` au profil
+mensuel enrichi (pays, ville, mois UTC). La temperature est anormale si l'ecart
+absolu depasse 5 degres C ; le vent si la vitesse depasse moyenne + 2 ecarts-types.
+La frequence d'alertes est calculee dans une fenetre horaire avec watermark de
+10 minutes. A partir de 10 mesures, on signale un ecart absolu superieur a
+max(0,20 ; 2 sqrt(p(1-p)/n)). Ce seuil est une heuristique, pas un test statistique
+exact ; avec peu de mesures, aucune conclusion de frequence n'est produite.
+Une alerte de frequence peut etre mise a jour au cours de la fenetre.
+Les mesures sans reference sont exclues. Les profils sont charges au demarrage.
+Les anomalies contiennent `is_anomaly`, `anomaly_type`, `event_time`, `city`,
+`country`, `variable`, `observed_value`, `expected_value`. Elles sont publiees
+sur `weather_anomalies` et ajoutees dans HDFS :
+`/hdfs-data/{country}/{city}/anomalies/{year}/{month}/anomalies.json`.
+La deduplication HDFS compare les enregistrements exacts ; Kafka reste au moins
+une fois en cas d'interruption entre publication et stockage.
+
+```powershell
+docker compose exec pyspark-notebook spark-submit /home/jovyan/work/weather_anomalies.py --once
+docker compose exec pyspark-notebook python /home/jovyan/work/weather_dashboard.py
+```
+
+Le mode `--once` traite les messages disponibles puis termine. Sans option, les
+jobs d'anomalies tournent en continu ; ne pas lancer plusieurs jobs Spark prenant
+tous les coeurs simultanement sur ce petit cluster. Les deux requetes partagent
+une session Spark et utilisent des checkpoints distincts. Pour rejouer une
+nouvelle mesure, lancer le producteur, la transformation puis le stockage HDFS
+et les anomalies. Le dashboard HTML autonome est genere a partir des fichiers
+HDFS reels, avec filtre par ville, mesures recentes, profils mensuels, records,
+comparaisons et anomalies. Les graphiques d'alertes et de codes meteo de l'exercice
+8 sont integres si disponibles. Ouvrir `work/resultats/dashboard.html` dans un
+navigateur ou via JupyterLab. C'est un instantane : relancer le script pour
+actualiser les donnees, pas un serveur de rafraichissement automatique. Les
+resultats generes sont ignores par Git et reproductibles avec les commandes.

@@ -116,3 +116,77 @@ docker compose exec pyspark-notebook spark-submit /home/jovyan/work/weather_visu
 ```
 
 Lancer le producteur de test une seule fois pour le premier controle : 3 mesures synthetiques dont 2 avec alerte. Elles restent dans le topic `weather_transformed_test`, sous `/hdfs-test` et dans `work/resultats/meteo_test/`. Elles ne doivent pas etre presentees comme des observations reelles. Les graphiques de test doivent comporter une mesure par niveau et le code meteo 2 doit etre dominant (2 occurrences). Les sorties de test ne sont pas versionnees.
+
+## Exercices 9 a 12 - Historique et climatologie
+
+Periode de demonstration : 2016-2025 inclus, dix annees civiles completes UTC.
+La source est l'API historique Open-Meteo (reanalyse ERA5, pas des observations
+ponctuelles de stations). Chaque requete couvre une annee ; on verifie les unites,
+la continuite des heures et la longueur des series avant publication. Le vent et
+les rafales sont en m/s, les precipitations en mm et la temperature en degres C.
+Les valeurs manquantes sont conservees a l'ingestion pour les controles qualite.
+
+```powershell
+docker compose exec pyspark-notebook python -u /home/jovyan/work/history_ingest.py Paris FR
+docker compose exec pyspark-notebook python -u /home/jovyan/work/history_ingest.py London GB
+docker compose exec pyspark-notebook python -u /home/jovyan/work/history_ingest.py Tokyo JP
+docker compose exec pyspark-notebook spark-submit /home/jovyan/work/history_store.py
+docker compose exec pyspark-notebook spark-submit /home/jovyan/work/climate_analysis.py
+```
+
+Les topics Kafka ne peuvent pas contenir de `/`. Le chemin logique demande dans
+l'enonce est donc represente par `weather_history_raw.france.paris` et
+`weather_records.france.paris` (meme convention pour les autres villes).
+Les topics sont crees automatiquement avec deux partitions, une replica.
+Les envois sont acquittes par Kafka par blocs. Le producteur peut republier des
+mesures apres un incident : le stockage Spark deduplique par pays, ville et
+horodatage. L'API peut appliquer des quotas ; en cas d'erreur, ne pas inventer de
+mesures. Les options `--start-year` et `--end-year` permettent de limiter la periode
+ou reprendre une annee. Le stockage relit les topics historiques disponibles en
+batch et fusionne les archives deja stockees, puis reecrit le parquet de chaque
+ville. La zone `_staging` evite de lire un chemin en cours de reecriture ; ce
+remplacement n'est pas transactionnel, ne lancer qu'une instance a la fois.
+Kafka reste un transport a retention limitee, HDFS est le stockage durable.
+
+Arborescence pour chaque ville sous `/hdfs-data/{country}/{city}/` :
+
+- `weather_history_raw/` : mesures horaires brutes dedupliquees, format Parquet.
+- `weather_records/records.json` : extremes de la periode (egalement dans Kafka).
+- `seasonal_profile/profile.json` : douze mois climatologiques, toutes annees confondues.
+- `seasonal_profile_enriched/{year}/profile.json` : profil de chaque annee.
+- `seasonal_profile_enriched/profile.json` : reference mensuelle globale enrichie pour l'exercice 13.
+- `seasonal_profile_enriched/quality.json` : rapport des valeurs invalides et mois incomplets.
+
+Les fichiers JSON sont en JSON Lines. Les records sont le jour UTC du maximum
+horaire de temperature, celui du minimum horaire, la rafale maximale et les
+cumuls de precipitations les plus forts sur un jour et sur un mois civil complet.
+En cas d'egalite, on retient la date la plus ancienne. On exclut les jours/mois
+incomplets des records de precipitations. Les records utilisent les valeurs
+valides de chaque variable, independamment des autres variables.
+
+Pour le profil, on interprete la borne basse `50°C` de l'enonce comme `-50°C`.
+La plage acceptee est [-50, 60] degres C et [0, 60] m/s. Les mesures hors bornes
+ou manquantes sont comptees et exclues du profil, sans imputation. On controle
+le nombre d'heures valides par mois et par annee, y compris les mois absents.
+Les profils calculent les moyennes, minima, maxima, ecarts-types population,
+medianes et quantiles approximatifs Q25/Q75 avec Spark. Les probabilites sont
+calculees par mesure horaire : niveau 2 prioritaire sur niveau 1, le niveau 0
+correspond a l'absence d'alerte. `alert_probability` est P(niveau 1 ou 2),
+`alert_probabilities` detaille P(niveau 1) et P(niveau 2). Une mesure ayant deux
+alertes ne compte qu'une fois pour ces probabilites. Les profils annuels sont
+conserves en plus de la reference globale. Aucune valeur manquante n'est inventee.
+
+Pour dix annees completes (2016, 2020 et 2024 bissextiles), on attend 87 672
+mesures horaires par ville et 263 016 pour les trois villes, avant exclusion de
+valeurs invalides. Ces chiffres sont des controles attendus, pas des resultats
+mesures avant execution.
+
+```powershell
+docker compose exec namenode hdfs dfs -ls /hdfs-data/France/Paris/weather_history_raw
+docker compose exec namenode hdfs dfs -cat /hdfs-data/France/Paris/seasonal_profile_enriched/quality.json
+docker compose exec namenode hdfs dfs -cat /hdfs-data/France/Paris/weather_records/records.json
+docker compose exec namenode hdfs dfs -cat /hdfs-data/France/Paris/seasonal_profile_enriched/2025/profile.json
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic weather_records.france.paris --from-beginning --timeout-ms 10000
+```
+
+Documentation de la source : https://open-meteo.com/en/docs/historical-weather-api

@@ -47,3 +47,72 @@ docker compose exec pyspark-notebook /usr/local/spark/bin/spark-submit --master 
 ```
 
 Le test verifie la connexion au master, execute un calcul distribue et lit les messages du topic avec Spark. Les resultats sont a verifier lors de l'execution.
+
+## Exercices 4 a 6
+
+Creer le topic de sortie :
+
+```powershell
+docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic weather_transformed --partitions 2 --replication-factor 1
+```
+
+Le producteur accepte desormais une ville et un pays (nom anglais ou code ISO).
+La recherche Open-Meteo filtre par pays, puis privilegie la ville homonyme la plus peuplee.
+Les coordonnees restent acceptees pour l'exercice 3, sans attribution de ville arbitraire.
+
+```powershell
+docker compose exec pyspark-notebook python /home/jovyan/work/current_weather.py Paris France --once
+docker compose exec pyspark-notebook python /home/jovyan/work/current_weather.py London GB --once
+```
+
+Tester les seuils sur six cas artificiels, sans publier ces donnees dans Kafka :
+
+```powershell
+docker compose exec pyspark-notebook spark-submit /home/jovyan/work/weather_transform.py --test
+```
+
+Executer le traitement sur les messages disponibles puis verifier le topic :
+
+```powershell
+docker compose exec pyspark-notebook spark-submit /home/jovyan/work/weather_transform.py --once
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic weather_transformed --from-beginning --timeout-ms 10000
+```
+
+Les seuils sont inclusifs aux bornes intermediaires : 10 a 20 m/s et 25 a 35 degres C correspondent a `level_1`. Les messages sans mesure valide sont filtres. Les mesures normales sont conservees pour les statistiques et les visualisations.
+
+```powershell
+docker compose exec pyspark-notebook spark-submit /home/jovyan/work/weather_aggregates.py --once
+```
+
+Fenetre glissante de 5 minutes, pas de 1 minute, watermark de 10 minutes sur la date de mesure UTC. Les statistiques sont calculees par pays et ville. Le total additionne les alertes de vent et de chaleur (une mesure peut produire deux alertes). Une mesure peut apparaitre dans plusieurs fenetres : ne pas additionner ces fenetres pour obtenir un total global. Les mesures sans ville/pays sont exclues des agregats regionaux.
+
+Le mode `--once` utilise Structured Streaming avec le trigger AvailableNow ; sans cette option, les jobs tournent en continu. Les checkpoints conservent les offsets et l'etat entre executions. Les agregats sont affiches avec foreachBatch en mode update : seules les fenetres modifiees sont affichees. Cette sortie est un outil de validation, pas un stockage persistant. Kafka fournit une livraison au moins une fois avec le sink Spark, donc des doublons restent possibles apres une reprise. Avec deux coeurs disponibles, executer les jobs Spark successivement pour les tests ; pour les lancer ensemble, allouer explicitement un coeur a chaque job avec `spark-submit --total-executor-cores 1 --executor-cores 1 ...`.
+
+## Exercices 7 et 8
+
+Le consommateur `weather_hdfs.py` lit le topic transforme et ecrit avec WebHDFS :
+
+- `/hdfs-data/{country}/{city}/weather.json` : toutes les mesures geocodees.
+- `/hdfs-data/{country}/{city}/alerts.json` : uniquement les mesures avec une alerte de vent ou de chaleur de niveau 1 ou 2. Le fichier est cree a la premiere alerte.
+
+Les fichiers utilisent le format JSON Lines (un objet JSON par ligne). La replication est fixee a 1 pour les nouveaux fichiers, car le cluster ne possede qu'un DataNode. Les offsets Kafka sont valides apres ecriture ou rejet d'un message invalide ; une erreur HDFS arrete le traitement. La livraison reste au moins une fois : une reprise apres une ecriture partielle peut produire des doublons. Les identifiants Kafka sont conserves dans les logs et les visualisations dedupliquent les mesures identiques. Les anciennes mesures sans ville/pays sont ignorees par ce consommateur. Lancer une seule instance d'ecriture par environnement pour eviter les append concurrents.
+
+```powershell
+docker compose exec pyspark-notebook python -u /home/jovyan/work/weather_hdfs.py --once
+docker compose exec namenode hdfs dfs -ls -R /hdfs-data
+docker compose exec pyspark-notebook spark-submit /home/jovyan/work/weather_visualisations.py
+```
+
+Le mode `--once` termine le consommateur apres 10 secondes sans message. Sans cette option, il tourne en continu. Les graphiques sont disponibles dans `work/resultats/meteo/` : temperature, vent, alertes et code meteo dominant par pays. Les agregations sont effectuees avec Spark. En cas d'egalite de frequence, le plus petit code est choisi. Les courbes utilisent des points visibles meme si une seule mesure est disponible.
+
+### Test isole du stockage et des graphiques
+
+```powershell
+docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic weather_transformed_test --partitions 2 --replication-factor 1
+docker compose exec pyspark-notebook python /home/jovyan/work/test_hdfs.py
+docker compose exec pyspark-notebook python -u /home/jovyan/work/weather_hdfs.py --test --once
+docker compose exec namenode hdfs dfs -cat /hdfs-test/France/Paris/alerts.json
+docker compose exec pyspark-notebook spark-submit /home/jovyan/work/weather_visualisations.py --test
+```
+
+Lancer le producteur de test une seule fois pour le premier controle : 3 mesures synthetiques dont 2 avec alerte. Elles restent dans le topic `weather_transformed_test`, sous `/hdfs-test` et dans `work/resultats/meteo_test/`. Elles ne doivent pas etre presentees comme des observations reelles. Les graphiques de test doivent comporter une mesure par niveau et le code meteo 2 doit etre dominant (2 occurrences). Les sorties de test ne sont pas versionnees.
